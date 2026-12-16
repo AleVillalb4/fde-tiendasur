@@ -1,3 +1,4 @@
+import json
 import os
 import time
 from enum import Enum
@@ -70,17 +71,74 @@ def calcular_costo(tokens_entrada: int, tokens_salida: int) -> float:
     """Costo en USD de una llamada, según los precios cargados en el .env."""
     return (tokens_entrada * PRECIO_ENTRADA + tokens_salida * PRECIO_SALIDA) / 1_000_000
 
+# 5. MOTOR CON MANEJO DE ERRORES
+def errores_legibles(e: ValidationError) -> list[dict]:
+    """Convierte los errores de Pydantic en una lista simple: campo, problema y tipo."""
+    return [
+        {
+            "campo": ".".join(map(str, err["loc"])) or "(json completo)",
+            "problema": err["msg"],
+            "tipo": err["type"],
+        }
+        for err in e.errors()
+    ]
+def error_api(codigo: str, e: Exception) -> dict:
+    """Error estructurado para fallas de la API: código propio y detalle recortado."""
+    return {"ok": False, "error": {"codigo": codigo, "detalle": str(e)[:300]}}
+
+
+def motor(consulta: str, id_pedido: str | None = None) -> dict:
+    """Procesa una consulta y devuelve un resultado estructurado, válido o con error."""
+    # 5.1 Validar la entrada antes de gastar tokens
+    try:
+        entrada = Entrada(consulta=consulta, id_pedido=id_pedido)
+    except ValidationError as e:
+        return {"ok": False, "error": {"codigo": "ENTRADA_INVALIDA", "errores": errores_legibles(e)}}
+
+    # 5.2 Llamar al modelo y validar la salida, con un reintento
+    mensajes = [{"role": "user", "content": entrada.model_dump_json()}]
+    ultimos_errores: list[dict] = []
+
+    for intento in (1, 2):
+        try:
+            texto, uso = llamar_modelo(mensajes)
+        except anthropic.RateLimitError as e:
+            return error_api("LIMITE_DE_USO", e)
+        except anthropic.APIConnectionError as e:
+            return error_api("SIN_CONEXION", e)
+        except anthropic.APIStatusError as e:
+            return error_api(f"HTTP_{e.status_code}", e)
+
+        try:
+            salida = Salida.model_validate_json(texto)
+            return {"ok": True, "salida": salida.model_dump(mode="json"), "intentos": intento, "uso": uso}
+        except ValidationError as e:
+            ultimos_errores = errores_legibles(e)
+            print(f"[intento {intento}] salida inválida: {ultimos_errores}")
+            # Autocorrección: le devolvemos al modelo su respuesta y los errores encontrados
+            mensajes.append({"role": "assistant", "content": texto or "(respuesta vacía)"})
+            mensajes.append({"role": "user", "content": (
+                "Tu respuesta no cumple el formato pedido. Errores: "
+                + json.dumps(ultimos_errores, ensure_ascii=False)
+                + ". Respondé de nuevo SOLO con el JSON corregido."
+            )})
+
+    # 5.3 Si fallaron los dos intentos: error estructurado, sin cortar el programa
+    return {"ok": False, "error": {"codigo": "SALIDA_INVALIDA", "errores": ultimos_errores}, "intentos": 2}
+
 
 if __name__ == "__main__":
-    entrada = Entrada(consulta="Quiero devolver mi pedido porque llegó roto", id_pedido="A-1043")
-    mensajes = [{"role": "user", "content": entrada.model_dump_json()}]
+    # Caso normal: debería validar en el primer intento
+    print(motor("Quiero devolver mi pedido porque llegó roto", "A-1043"))
 
-    texto, uso = llamar_modelo(mensajes)
-    print("Texto crudo:", texto)
-    print("Uso:", uso)
+    # Caso forzado: un prompt que pide texto libre hace fallar la validación
+    SYSTEM_PROMPT = "Respondé en texto libre, en una sola frase, sin JSON."
+    print(motor("Quiero cambiar el talle", "A-1043"))
 
-    costo = calcular_costo(uso["tokens_entrada"], uso["tokens_salida"])
-    print(f"Costo USD: {costo:.6f}")
+    # Caso error de API: clave inválida
+    cliente = anthropic.Anthropic(api_key="clave-invalida-de-prueba")
+    print(motor("Quiero cambiar el talle", "A-1043"))
 
-    salida = Salida.model_validate_json(texto)
-    print("Validada:", salida.model_dump(mode="json"))
+    # Caso sin conexión: un servidor que no existe, sin reintentos del SDK
+    cliente = anthropic.Anthropic(base_url="http://localhost:9", max_retries=0)
+    print(motor("Quiero cambiar el talle", "A-1043"))
